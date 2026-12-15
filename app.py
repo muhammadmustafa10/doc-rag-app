@@ -32,7 +32,7 @@ st.set_page_config(
 )
 
 EMBED_MODEL_NAME = "BAAI/bge-small-en-v1.5"  # open-source, small, fast, CPU friendly
-DEFAULT_LLM = "llama-3.3-70b-versatile"       # open-source Llama model hosted on Groq
+DEFAULT_LLM = "openai/gpt-oss-120b"           # open-weight model hosted on Groq (change in sidebar)
 
 # ----------------------------------------------------------------------------
 # Styling: vibrant gradient theme, animations, responsive layout
@@ -356,13 +356,16 @@ def build_messages(question: str, contexts, history, max_history: int = 6):
 
 def stream_answer(client: Groq, model: str, messages, temperature: float):
     """Yield text pieces from the Groq streaming API."""
-    stream = client.chat.completions.create(
+    kwargs = dict(
         model=model,
         messages=messages,
         temperature=temperature,
-        max_tokens=1024,
+        max_tokens=2048,  # reasoning models spend part of this budget on thinking
         stream=True,
     )
+    if model.startswith("openai/gpt-oss"):
+        kwargs["reasoning_effort"] = "low"  # faster answers, fewer tokens used
+    stream = client.chat.completions.create(**kwargs)
     for event in stream:
         delta = event.choices[0].delta.content
         if delta:
@@ -370,21 +373,23 @@ def stream_answer(client: Groq, model: str, messages, temperature: float):
 
 
 def friendly_error(err: Exception) -> str:
+    detail = getattr(err, "message", None) or str(err)
     if isinstance(err, groq.AuthenticationError):
         return (
             "🔑 **The API key was rejected.** Paste a valid Groq API key in the sidebar "
             "(get one free at console.groq.com/keys)."
         )
-    if isinstance(err, groq.NotFoundError) or isinstance(err, groq.BadRequestError):
+    if isinstance(err, (groq.NotFoundError, groq.BadRequestError, groq.PermissionDeniedError)):
         return (
-            "🤖 **The model name was not accepted.** Check the exact model ID at "
-            "console.groq.com/docs/models and enter it in the sidebar."
+            "🤖 **Groq did not accept this model/request.** Click **Browse available models** "
+            "in the sidebar and pick one from the list. Groq's reply: "
+            f"`{detail}`"
         )
     if isinstance(err, groq.RateLimitError):
         return "⏳ **Rate limit reached.** Wait a moment, or use your own API key in the sidebar."
     if isinstance(err, groq.APIConnectionError):
         return "🌐 **Could not reach Groq.** Check your internet connection and try again."
-    return f"⚠️ **Something went wrong:** {err}"
+    return f"⚠️ **Something went wrong:** {detail}"
 
 
 # ----------------------------------------------------------------------------
@@ -437,13 +442,39 @@ with st.sidebar:
                 st.error(friendly_error(e))
 
     st.markdown("**🤖 Model name**")
-    model_name = st.text_input(
+    st.session_state.setdefault("model_input", DEFAULT_LLM)
+    st.text_input(
         "Model",
-        value=DEFAULT_LLM,
-        help="Any chat model ID available on Groq, e.g. llama-3.3-70b-versatile, "
-        "llama-3.1-8b-instant. See console.groq.com/docs/models",
+        key="model_input",
+        help="Any chat model ID available on Groq, e.g. openai/gpt-oss-120b. "
+        "Click 'Browse available models' to see what your key can use.",
         label_visibility="collapsed",
-    ).strip() or DEFAULT_LLM
+    )
+    model_name = st.session_state.model_input.strip() or DEFAULT_LLM
+
+    def _pick_model():
+        st.session_state.model_input = st.session_state.model_pick
+
+    if st.button("Browse available models", use_container_width=True):
+        if not active_key:
+            st.error("Add an API key first.")
+        else:
+            try:
+                ids = sorted(m.id for m in Groq(api_key=active_key).models.list().data)
+                skip = ("whisper", "orpheus", "guard", "tts", "embed")
+                st.session_state.model_list = [i for i in ids if not any(x in i for x in skip)]
+            except Exception as e:
+                st.error(friendly_error(e))
+
+    if st.session_state.get("model_list"):
+        st.selectbox(
+            "Pick a model",
+            st.session_state.model_list,
+            index=None,
+            placeholder="Choose a model…",
+            key="model_pick",
+            on_change=_pick_model,
+        )
 
     st.divider()
     st.markdown("**🧪 Retrieval options**")
